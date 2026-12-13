@@ -1519,7 +1519,9 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
     group: { workspaceId: string; title: string; rows: SessionSummary[] },
     index: number,
   ): ReactElement => {
-    const draggable = group.workspaceId !== '__ungrouped__'
+    // Reordering is disabled while filtering: the drop judge reads the
+    // visible group order, which a filter no longer reflects.
+    const draggable = group.workspaceId !== '__ungrouped__' && !searchActive
     const collapsed = isCollapsed(group.workspaceId)
     const workspaceSelectable = group.rows.filter((session) => !session.running && session.id !== list.current)
     const workspaceAllSelected = workspaceSelectable.length > 0 && workspaceSelectable.every((session) => selectedIds.has(session.id))
@@ -3310,7 +3312,9 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
     group: { workspaceId: string; title: string; rows: DrawerRow[] },
     index: number,
   ): ReactElement => {
-    const draggable = group.workspaceId !== '__ungrouped__'
+    // Reordering is disabled while filtering: the drop judge reads the
+    // visible group order, which a filter no longer reflects.
+    const draggable = group.workspaceId !== '__ungrouped__' && !searchActive
     const collapsed = isCollapsed(group.workspaceId)
     return createElement('div', {
       className: 'dsh-delete-session__group-label dsh-delete-session__group-label--foldable'
