@@ -1,4 +1,9 @@
-## Unreleased
+## v0.3.0 (2026-12-14)
+
+### 兼容
+
+- **适配 DSH 0.3.0-rc.1**：`package.json` 新增 `engines.dsh: >=0.2.1-rc.1 <0.4.0-0`（DSH 两侧都优先按 `engines.dsh` 判定，0.3 的安装门不再把本插件判为不兼容而要求逐版本豁免），六个 `@deepseek-ai/dsh-*` peer 范围追加 `|| ^0.3.0-rc.1`；0.3 不再随宿主附带 `@deepseek-ai/dsh-scope`，该 peer 标为可选。
+- 实测：0.3.0-rc.1 隔离环境安装无需 `allow-version`，`/dsh-session-manager/trash` 等接口正常返回，客户端 bundle 与 0.2.2-rc.5 一致加载。
 
 ### 新增
 
