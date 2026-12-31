@@ -19,6 +19,7 @@ import {
   RESTORE_ROUTE,
   STATS_ROUTE,
   TRASH_ROUTE,
+  TRASH_AUTO_EVICT_ROUTE,
 } from '../src/contract.js'
 
 type Handler = (req: unknown, res: unknown) => Promise<void>
@@ -27,8 +28,9 @@ interface MockHost {
   ctx: Context
   routes: Map<string, Handler>
   calls: { archive: string[]; unarchive: string[]; deleteSession: string[]; externalWsSets: number }
-  entriesState: { entries: TrashEntry[]; thresholdRatio?: number }
+  entriesState: { entries: TrashEntry[]; thresholdRatio?: number; autoEvict?: boolean }
   wsState: { initialized: boolean; workspaceIds: string[]; archivedSessionIds: string[] }
+  failNextTrashWrite(): void
   sessionDir(sessionId: string): string
   trashDir(sessionId: string): string
   writeSession(sessionId: string, payload: string): string
@@ -44,7 +46,8 @@ function makeMockHost(options: { style: '0.4' | '0.2'; activeWork?: string[] }, 
 
   const routes = new Map<string, Handler>()
   const calls = { archive: [] as string[], unarchive: [] as string[], deleteSession: [] as string[], externalWsSets: 0 }
-  let entriesState: { entries: TrashEntry[]; thresholdRatio?: number } = { entries: [] }
+  let entriesState: { entries: TrashEntry[]; thresholdRatio?: number; autoEvict?: boolean } = { entries: [] }
+  let failTrashWrite = false
   let wsState = { initialized: true, workspaceIds: [] as string[], archivedSessionIds: [] as string[] }
   let viaRegistry = false
   let activeWork = new Set(options.activeWork ?? [])
@@ -150,6 +153,10 @@ function makeMockHost(options: { style: '0.4' | '0.2'; activeWork?: string[] }, 
           global: {
             get: () => entriesState,
             set: async (next: { entries: TrashEntry[]; thresholdRatio?: number }) => {
+              if (failTrashWrite) {
+                failTrashWrite = false
+                throw new Error('injected trash storage write failure')
+              }
               spec.global.schema.parse(next)
               entriesState = next
             },
@@ -194,6 +201,7 @@ function makeMockHost(options: { style: '0.4' | '0.2'; activeWork?: string[] }, 
     calls,
     get entriesState() { return entriesState },
     get wsState() { return wsState },
+    failNextTrashWrite() { failTrashWrite = true },
     sessionDir,
     trashDir,
     writeDir(dir: string, payload: string, extraFiles: Record<string, string> = {}) {
@@ -589,4 +597,105 @@ describe('trash data-safety route regressions', () => {
     expect(h.readPayload(h.trashDir(id))).toBe('first copy')
     expect(readFileSync(join(orig, 'NEW_MARKER.txt'), 'utf8')).toBe('unlisted new content')
   })
+
+  it('autoEvict is OFF by default; toggle route validates boolean and persists to domain', async () => {
+    const h = await boot('0.4')
+    const toggle = h.routes.get(TRASH_AUTO_EVICT_ROUTE)!
+    const trashRoute = h.routes.get(TRASH_ROUTE)!
+
+    const initial = await invoke(trashRoute, 'GET')
+    expect(initial.body.autoEvict).toBe(false)
+
+    expect((await invoke(toggle, 'GET')).status).toBe(405)
+    const bad = await invoke(toggle, 'POST', { enabled: 'yes' })
+    expect(bad.status).toBe(400)
+    expect(bad.body.error).toBe('invalid-enabled')
+
+    const on = await invoke(toggle, 'POST', { enabled: true })
+    expect(on.status).toBe(200)
+    expect(on.body).toMatchObject({ ok: true, autoEvict: true })
+    expect(h.entriesState.autoEvict).toBe(true)
+    expect((await invoke(trashRoute, 'GET')).body.autoEvict).toBe(true)
+
+    const off = await invoke(toggle, 'POST', { enabled: false })
+    expect(off.body).toMatchObject({ ok: true, autoEvict: false })
+    expect(h.entriesState.autoEvict).toBe(false)
+  })
+
+  it.each(['0.4', '0.2'] as const)(
+    'when autoEvict is ON, 11th delete succeeds and rolls out ONLY the oldest item (%s)',
+    async (style) => {
+      const h = await boot(style)
+      const del = h.routes.get(DELETE_ROUTE)!
+      const toggle = h.routes.get(TRASH_AUTO_EVICT_ROUTE)!
+      await invoke(toggle, 'POST', { enabled: true })
+
+      const ids: string[] = []
+      for (let n = 1; n <= TRASH_LIMIT + 1; n++) {
+        const id = `session-00000000-0000-0000-0000-0000000050${String(n).padStart(2, '0')}`
+        ids.push(id)
+        h.writeSession(id, `P-${n}`)
+        const r = await invoke(del, 'POST', { sessionId: id })
+        expect(r.status).toBe(200)
+        if (n <= TRASH_LIMIT) expect(r.body.evicted ?? 0).toBe(0)
+        else expect(r.body.evicted).toBe(1)
+      }
+
+      const trash = await invoke(h.routes.get(TRASH_ROUTE)!, 'GET')
+      const trashedIds = (trash.body.entries as TrashEntry[]).map((entry) => entry.sessionId)
+      expect(trashedIds).toEqual(ids.slice(1))
+      expect(trash.body.autoEvict).toBe(true)
+      // Oldest item's trash copy and archive flag are gone; all 10 kept copies intact.
+      expect(existsSync(h.trashDir(ids[0]))).toBe(false)
+      expect(h.wsState.archivedSessionIds).not.toContain(ids[0])
+      for (let i = 1; i < ids.length; i++) {
+        expect(h.readPayload(h.trashDir(ids[i]))).toBe(`P-${i + 1}`)
+        expect(h.wsState.archivedSessionIds).toContain(ids[i])
+      }
+
+      // Toggling back OFF while full immediately restores 409 refusal on next new delete.
+      await invoke(toggle, 'POST', { enabled: false })
+      const extra = 'session-00000000-0000-0000-0000-000000005099'
+      const extraDir = h.writeSession(extra, 'P-12')
+      const refused = await invoke(del, 'POST', { sessionId: extra })
+      expect(refused.status).toBe(409)
+      expect(refused.body.error).toBe('trash-full')
+      expect(h.readPayload(extraDir)).toBe('P-12')
+    },
+  )
+
+  it.each(['0.4', '0.2'] as const)(
+    'when autoEvict is ON, a failed new trash write NEVER evicts old items and rolls back (%s)',
+    async (style) => {
+      const h = await boot(style)
+      const del = h.routes.get(DELETE_ROUTE)!
+      const toggle = h.routes.get(TRASH_AUTO_EVICT_ROUTE)!
+
+      const originalIds: string[] = []
+      for (let n = 1; n <= TRASH_LIMIT; n++) {
+        const id = `session-00000000-0000-0000-0000-0000000060${String(n).padStart(2, '0')}`
+        originalIds.push(id)
+        h.writeSession(id, `KEEP-${n}`)
+        expect((await invoke(del, 'POST', { sessionId: id })).status).toBe(200)
+      }
+      await invoke(toggle, 'POST', { enabled: true })
+
+      const newId = 'session-00000000-0000-0000-0000-000000006099'
+      const newDir = h.writeSession(newId, 'NEW-11')
+      h.failNextTrashWrite()
+      const failed = await invoke(del, 'POST', { sessionId: newId })
+      expect(failed.status).toBe(500)
+
+      // All 10 existing entries AND trash copies survived untouched.
+      const trash = await invoke(h.routes.get(TRASH_ROUTE)!, 'GET')
+      expect((trash.body.entries as TrashEntry[]).map((entry) => entry.sessionId)).toEqual(originalIds)
+      for (let n = 1; n <= TRASH_LIMIT; n++) {
+        const id = originalIds[n - 1]
+        expect(h.readPayload(h.trashDir(id))).toBe(`KEEP-${n}`)
+      }
+      // New session artifact rolled back to its original directory.
+      expect(existsSync(h.trashDir(newId))).toBe(false)
+      expect(h.readPayload(newDir)).toBe('NEW-11')
+    },
+  )
 })

@@ -14,9 +14,11 @@
  *     (a blank session without an artifact just records the entry).
  *  3. Archive the session so every client hides the row immediately.
  *  4. Record the entry (original path + deletedAt) in the plugin's storage
- *     domain. When the trash is already at TRASH_LIMIT, new soft deletes are
- *     refused with 409 `trash-full` before any archive or file move — entries
- *     already in the trash are never evicted implicitly.
+ *     domain. By default (autoEvict off), when the trash is already at
+ *     TRASH_LIMIT new soft deletes are refused with 409 `trash-full` before any
+ *     archive or file move. When the user explicitly enables `autoEvict` (POST
+ *     /trash-auto-evict), a new soft delete commits first and only then rolls
+ *     out the oldest trash entries (never touching their non-trash files).
  *
  * Restore flow:
  *  1. Find the trash entry; move the artifact back to its original path.

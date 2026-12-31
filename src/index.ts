@@ -14,9 +14,11 @@
  *     (a blank session without an artifact just records the entry).
  *  3. Archive the session so every client hides the row immediately.
  *  4. Record the entry (original path + deletedAt) in the plugin's storage
- *     domain. When the trash is already at TRASH_LIMIT, new soft deletes are
- *     refused with 409 `trash-full` before any archive or file move — entries
- *     already in the trash are never evicted implicitly.
+ *     domain. By default (autoEvict off), when the trash is already at
+ *     TRASH_LIMIT new soft deletes are refused with 409 `trash-full` before any
+ *     archive or file move. When the user explicitly enables `autoEvict` (POST
+ *     /trash-auto-evict), a new soft delete commits first and only then rolls
+ *     out the oldest trash entries (never touching their non-trash files).
  *
  * Restore flow:
  *  1. Find the trash entry; move the artifact back to its original path.
@@ -198,11 +200,13 @@ const trashDomainSpec = defineDomain({
   name: 'dsh_delete_session',
   version: 1,
   global: {
-    schema: z.object({
-      entries: z.array(trashEntrySchema),
-      // User-set compaction threshold (0.17–0.9); absent = not configured.
-      thresholdRatio: z.number().optional(),
-    }),
+      schema: z.object({
+        entries: z.array(trashEntrySchema),
+        // User-set compaction threshold (0.17–0.9); absent = not configured.
+        thresholdRatio: z.number().optional(),
+        // Opt-in rolling eviction of oldest trash items when full (default false).
+        autoEvict: z.boolean().optional(),
+      }),
     initial: { entries: [] },
   },
   tables: {},
@@ -378,6 +382,15 @@ export function setup(ctx: Context): Promise<() => Promise<void>> {
         throw error
       })
     }
+    const getAutoEvict = (): boolean =>
+      (trash.global.get() as { autoEvict?: boolean }).autoEvict === true
+    const setAutoEvict = async (enabled: boolean): Promise<void> => {
+      const current = trash.global.get() as { entries: TrashEntry[]; thresholdRatio?: number; autoEvict?: boolean }
+      await trash.global.set({ ...current, autoEvict: enabled }).catch((error) => {
+        ctx.logger.warn('[dsh-session-manager] auto-evict setting persist failed:', error)
+        throw error
+      })
+    }
 
     let mutationTail: Promise<void> = Promise.resolve()
     const withMutationLock = <T>(operation: () => Promise<T>): Promise<T> => {
@@ -443,12 +456,12 @@ export function setup(ctx: Context): Promise<() => Promise<void>> {
               return
             }
 
-            // Refuse BEFORE archiving or moving anything when the trash is at
-            // capacity. Never evict (and silently destroy) an existing item —
-            // least of all one this same batch just moved into the trash.
+            // Unless the user explicitly enabled autoEvict: refuse BEFORE
+            // archiving or moving anything when the trash is at capacity.
+            // Never evict an existing item implicitly by default.
             const entries = getEntries()
             const existingIndex = entries.findIndex((entry) => entry.sessionId === id)
-            if (existingIndex < 0 && entries.length >= TRASH_LIMIT) {
+            if (existingIndex < 0 && entries.length >= TRASH_LIMIT && !getAutoEvict()) {
               ctx.logger.info?.(`[dsh-session-manager] delete ${id} refused: trash full (${entries.length}/${TRASH_LIMIT})`)
               respond(res, 409, { ok: false, error: 'trash-full', limit: TRASH_LIMIT })
               return
@@ -519,9 +532,30 @@ export function setup(ctx: Context): Promise<() => Promise<void>> {
               } else {
                 next = [...entries, { sessionId: id, cwd: meta?.cwd, originalPath, deletedAt: Date.now() }]
               }
+              // Only present when autoEvict let a full trash accept a new entry.
+              const overflow: TrashEntry[] = next.length > TRASH_LIMIT ? next.slice(0, next.length - TRASH_LIMIT) : []
+              if (overflow.length > 0) next = next.slice(next.length - TRASH_LIMIT)
               await setEntries(next)
 
-              respond(res, 200, { ok: true })
+              // Rolling eviction cleanup runs ONLY AFTER the new trash entry is
+              // durably committed (so a failed delete never destroys old items).
+              // It removes trash copies and clears registry references, never
+              // files outside trashSessionDir. Failures only warn.
+              for (const evictedEntry of overflow) {
+                try {
+                  const evictedId = evictedEntry.sessionId as SessionId
+                  await rm(trashSessionDir(evictedId), { recursive: true, force: true })
+                  const evictRegistry = ctx.get('workspaceRegistry') as { deleteSession?(id: SessionId): Promise<unknown> } | undefined
+                  if (typeof evictRegistry?.deleteSession === 'function' && ctx.agents.get(evictedId) === undefined) {
+                    await evictRegistry.deleteSession(evictedId).catch(() => {})
+                  }
+                  await unarchive(ctx, evictedId).catch(() => {})
+                } catch (evictError) {
+                  ctx.logger.warn(`[dsh-session-manager] auto-evict cleanup failed for ${evictedEntry.sessionId}:`, evictError)
+                }
+              }
+
+              respond(res, 200, { ok: true, ...(overflow.length > 0 ? { evicted: overflow.length } : {}) })
             } catch (error) {
               if (artifactMoved && originalPath !== undefined && existsSync(trashPath) && !existsSync(originalPath)) {
                 try {
@@ -777,10 +811,37 @@ export function setup(ctx: Context): Promise<() => Promise<void>> {
       path: `${ROUTE_PREFIX}/trash`,
       handler: async (_req, res) => {
         try {
-          respond(res, 200, { ok: true, entries: getEntries(), limit: TRASH_LIMIT })
+          respond(res, 200, { ok: true, entries: getEntries(), limit: TRASH_LIMIT, autoEvict: getAutoEvict() })
         } catch (error) {
           ctx.logger.warn('[dsh-session-manager] trash list failed:', error)
           respond(res, 500, { ok: false, error: 'trash-list-failed' })
+        }
+      },
+    })
+
+    // POST /dsh-session-manager/trash-auto-evict — toggle the opt-in rolling
+    // eviction mode (`{ enabled: boolean }`, default false = refuse when full).
+    ctx.webServer.register({
+      kind: 'exact',
+      path: `${ROUTE_PREFIX}/trash-auto-evict`,
+      handler: async (req, res) => {
+        if (req.method !== 'POST') return respond(res, 405, { ok: false, error: 'method-not-allowed' })
+        let body: unknown
+        try {
+          body = await readJsonBody(req)
+        } catch {
+          return respond(res, 400, { ok: false, error: 'bad-request' })
+        }
+        const enabled = (body as { enabled?: unknown } | null)?.enabled
+        if (typeof enabled !== 'boolean') {
+          return respond(res, 400, { ok: false, error: 'invalid-enabled' })
+        }
+        try {
+          await setAutoEvict(enabled)
+          respond(res, 200, { ok: true, autoEvict: enabled })
+        } catch (error) {
+          ctx.logger.warn('[dsh-session-manager] trash-auto-evict save failed:', error)
+          respond(res, 500, { ok: false, error: 'auto-evict-save-failed' })
         }
       },
     })

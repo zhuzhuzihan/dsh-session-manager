@@ -42,10 +42,12 @@ import {
   RESTORE_ROUTE,
   STATS_ROUTE,
   TRASH_ROUTE,
+  TRASH_AUTO_EVICT_ROUTE,
   isForkMigrationRequiredCode,
   isForkUnavailableCode,
   type ActionResultResponse,
   type TrashEntry,
+  type TrashAutoEvictResponse,
   type TrashListResponse,
 } from '../contract.ts'
 
@@ -223,6 +225,44 @@ function saveTitle(sessionId: string, title: string): void {
   } catch {
     // Storage unavailable: title display degrades to the session id.
   }
+}
+
+async function postTrashAutoEvict(enabled: boolean): Promise<boolean> {
+  const response = await fetch(TRASH_AUTO_EVICT_ROUTE, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+  })
+  const data = (await response.json().catch(() => ({}))) as TrashAutoEvictResponse
+  if (!response.ok || data.ok !== true) throw new Error(data.error ?? `HTTP ${response.status}`)
+  return data.autoEvict === true
+}
+
+/** Opt-in rolling-eviction checkbox plus the mode-specific trash hint line. */
+function TrashAutoEvictOption({ autoEvict, busy, onToggle, limit }: {
+  autoEvict: boolean
+  busy: boolean
+  onToggle: (next: boolean) => void
+  limit: number
+}): ReactElement {
+  const strings = useLocaleStrings()
+  return createElement(Fragment, null,
+    createElement('div', { className: 'dsh-delete-session__batch' },
+      createElement('label', { className: 'dsh-delete-session__batch-select-all' },
+        createElement('input', {
+          type: 'checkbox',
+          checked: autoEvict,
+          disabled: busy,
+          onChange: (event: ChangeEvent<HTMLInputElement>) => onToggle(event.currentTarget.checked),
+          'aria-label': strings.autoEvictLabel,
+        }),
+        createElement('span', null, strings.autoEvictLabel),
+      ),
+    ),
+    createElement('div', { className: 'dsh-delete-session__group-hint' },
+      (autoEvict ? strings.trashAutoEvictHint : strings.trashHint).replace('{limit}', String(limit)),
+    ),
+  )
 }
 
 /** Resolve a trash entry's display title: live row, remembered title, id. */
@@ -1224,6 +1264,11 @@ function stringsOf() {
         archivedHint: '已归档会话删除后移入回收站；这里只是归档状态（侧边栏隐藏）。',
         trashGroup: '回收站',
         trashHint: '最多保留 {limit} 条已删除会话。回收站满后新的删除会被拒绝，不会自动清除已有记录。',
+        autoEvictLabel: '回收站满时自动滚动清除最早记录',
+        trashAutoEvictHint: '已开启自动滚动清除：回收站满（{limit} 条）后继续删除会自动永久清除最早的回收站副本（不动原位置其他文件）。',
+        autoEvictSaveFailed: '切换「自动滚动清除」失败',
+        batchAutoEvictConfirmNote: '\n（已开启自动滚动清除：超出剩余空位的删除会把回收站里最早的记录永久清出。）',
+        evictedCountNote: (count: number) => `（本次按设置自动滚动清除了 ${count} 条最早的回收站记录）`,
         trashEmpty: '回收站为空。',
         trashLoadFailed: '回收站加载失败',
         restore: '恢复',
@@ -1329,6 +1374,11 @@ function stringsOf() {
         archivedHint: 'Deleting an archived session moves it to the trash; this list is just the archived (sidebar-hidden) state.',
         trashGroup: 'Trash',
         trashHint: 'Keeps up to {limit} deleted sessions. When full, new deletions are refused — existing items are never removed automatically.',
+        autoEvictLabel: 'Auto-evict oldest records when Trash is full',
+        trashAutoEvictHint: 'Auto-evict is ON: once Trash is full ({limit} items), deleting more permanently removes the oldest trash copies (never other files outside Trash).',
+        autoEvictSaveFailed: 'Failed to update auto-evict setting',
+        batchAutoEvictConfirmNote: '\n(Auto-evict is ON: deletes beyond remaining capacity will permanently remove the oldest items currently in Trash.)',
+        evictedCountNote: (count: number) => ` (${count} oldest trash item(s) auto-evicted per your setting)`,
         trashEmpty: 'The trash is empty.',
         trashLoadFailed: 'Failed to load the trash',
         restore: 'Restore',
@@ -1423,6 +1473,9 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
   const [trash, setTrash] = useState<TrashEntry[] | null>(null)
   const [trashLimit, setTrashLimit] = useState(10)
   const [trashFailed, setTrashFailed] = useState(false)
+  const [autoEvict, setAutoEvict] = useState(false)
+  const [autoEvictBusy, setAutoEvictBusy] = useState(false)
+  const autoEvictSavingRef = useRef(false)
   const [busyId, setBusyId] = useState<string | null>(null)
   const [notice, setNotice] = useState<Notice | null>(null)
   const [statsId, setStatsId] = useState<string | null>(null)
@@ -1462,6 +1515,7 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
         setTrash(data.entries)
         setTrashLimit(data.limit)
         setTrashFailed(false)
+        if (!autoEvictSavingRef.current) setAutoEvict(data.autoEvict === true)
       } else {
         setTrashFailed(true)
       }
@@ -1469,6 +1523,20 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
       setTrashFailed(true)
     }
   }, [])
+  const handleToggleAutoEvict = useCallback(async (next: boolean): Promise<void> => {
+    autoEvictSavingRef.current = true
+    setAutoEvictBusy(true)
+    setAutoEvict(next)
+    try {
+      setAutoEvict(await postTrashAutoEvict(next))
+    } catch {
+      setAutoEvict(!next)
+      showNotice({ kind: 'error', text: strings.autoEvictSaveFailed })
+    } finally {
+      autoEvictSavingRef.current = false
+      setAutoEvictBusy(false)
+    }
+  }, [strings, showNotice])
   useEffect(() => {
     void loadTrash()
   }, [loadTrash])
@@ -1826,7 +1894,11 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
       const data = (await response.json().catch(() => ({}))) as ActionResultResponse
       if (!response.ok || data.ok !== true) throw new Error(data.error ?? `HTTP ${response.status}`)
       await loadTrash()
-      showNotice({ kind: 'ok', text: strings.deleted.replace('{title}', title) })
+      const evicted = data.evicted ?? 0
+      showNotice({
+        kind: 'ok',
+        text: strings.deleted.replace('{title}', title) + (evicted > 0 ? strings.evictedCountNote(evicted) : ''),
+      })
       // Drop the deleted session from the official client-side summaries so
       // the subagent catalog (indexSubagentDescendants) stops tracking it
       // (the host never emits session-removed for a cold session we moved).
@@ -1868,14 +1940,19 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
     const freeSlots = Math.max(0, trashLimit - (trash?.length ?? 0))
     let confirmText = strings.batchDeleteConfirm.replace('{count}', String(ids.length))
     if (ids.length > freeSlots) {
-      confirmText += strings.batchTrashFullConfirmNote
-        .replace('{free}', String(freeSlots))
-        .replace('{count}', String(ids.length))
+      if (autoEvict) {
+        confirmText += strings.batchAutoEvictConfirmNote
+      } else {
+        confirmText += strings.batchTrashFullConfirmNote
+          .replace('{free}', String(freeSlots))
+          .replace('{count}', String(ids.length))
+      }
     }
     if (!window.confirm(confirmText)) return
     setNotice(null)
     let okCount = 0
     let failCount = 0
+    let evictedTotal = 0
     const failedTitles: string[] = []
     for (let i = 0; i < ids.length; i++) {
       const sessionId = ids[i]
@@ -1890,6 +1967,7 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
         const data = (await response.json().catch(() => ({}))) as ActionResultResponse
         if (!response.ok || data.ok !== true) throw new Error(data.error ?? `HTTP ${response.status}`)
         okCount += 1
+        evictedTotal += data.evicted ?? 0
       } catch (error) {
         failCount += 1
         const code = error instanceof Error ? error.message : ''
@@ -1909,16 +1987,17 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
     }
     setSelectedIds(new Set())
     await loadTrash()
+    const evictSuffix = evictedTotal > 0 ? strings.evictedCountNote(evictedTotal) : ''
     if (failCount === 0) {
-      showNotice({ kind: 'ok', text: strings.batchDeleted.replace('{count}', String(okCount)) })
+      showNotice({ kind: 'ok', text: strings.batchDeleted.replace('{count}', String(okCount)) + evictSuffix })
     } else {
       const detail = failedTitles.slice(0, 3).join(strings.listSeparator) + (failedTitles.length > 3 ? '…' : '')
       const result = strings.batchResult(okCount, ids.length, failCount, detail)
-      showNotice({ kind: 'error', text: strings.batchFailed.replace('{msg}', result) })
+      showNotice({ kind: 'error', text: strings.batchFailed.replace('{msg}', result) + evictSuffix })
     }
     // Same as single delete: drop deleted sessions from the retained summaries.
     void (sessions as unknown as { refresh?: () => Promise<unknown> }).refresh?.()
-  }, [selectedIds, batchSelectable, strings, list.byId, trash, trashLimit, loadTrash, showNotice, sessions])
+  }, [selectedIds, batchSelectable, strings, list.byId, trash, trashLimit, autoEvict, loadTrash, showNotice, sessions])
 
   const handleRestore = useCallback(async (sessionId: string, title: string): Promise<void> => {
     if (!window.confirm(strings.restoreConfirm.replace('{title}', title))) return
@@ -2389,9 +2468,12 @@ function SessionManager({ useSessions, useWorkspaces, api, sessions, workspaceAc
             : createElement('ul', { className: 'dsh-delete-session__list' },
                 ...trash.map((entry) => renderTrashRow(entry)),
               )),
-      createElement('div', { className: 'dsh-delete-session__group-hint' },
-        strings.trashHint.replace('{limit}', String(trashLimit)),
-      ),
+      createElement(TrashAutoEvictOption, {
+        autoEvict,
+        busy: autoEvictBusy,
+        onToggle: (next: boolean) => void handleToggleAutoEvict(next),
+        limit: trashLimit,
+      }),
     ),
     renderStatsDialog(),
   )
@@ -3009,6 +3091,9 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
   const [trash, setTrash] = useState<TrashEntry[] | null>(null)
   const [trashLimit, setTrashLimit] = useState(10)
   const [trashFailed, setTrashFailed] = useState(false)
+  const [autoEvict, setAutoEvict] = useState(false)
+  const [autoEvictBusy, setAutoEvictBusy] = useState(false)
+  const autoEvictSavingRef = useRef(false)
   const [archivedOpen, setArchivedOpen] = useState(false)
   const [trashOpen, setTrashOpen] = useState(state.view === 'trash')
   const [busyId, setBusyId] = useState<string | null>(null)
@@ -3066,6 +3151,7 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
         setTrash(trashData.entries)
         setTrashLimit(trashData.limit)
         setTrashFailed(false)
+        if (!autoEvictSavingRef.current) setAutoEvict(trashData.autoEvict === true)
       } else {
         setTrashFailed(true)
       }
@@ -3096,6 +3182,7 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
         setTrash(data.entries)
         setTrashLimit(data.limit)
         setTrashFailed(false)
+        if (!autoEvictSavingRef.current) setAutoEvict(data.autoEvict === true)
       } else {
         setTrashFailed(true)
       }
@@ -3103,6 +3190,20 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
       setTrashFailed(true)
     }
   }, [])
+  const handleToggleAutoEvict = useCallback(async (next: boolean): Promise<void> => {
+    autoEvictSavingRef.current = true
+    setAutoEvictBusy(true)
+    setAutoEvict(next)
+    try {
+      setAutoEvict(await postTrashAutoEvict(next))
+    } catch {
+      setAutoEvict(!next)
+      window.alert(strings.autoEvictSaveFailed)
+    } finally {
+      autoEvictSavingRef.current = false
+      setAutoEvictBusy(false)
+    }
+  }, [strings])
 
   const showAlert = (text: string): void => {
     window.alert(text)
@@ -3831,9 +3932,12 @@ function SessionDrawer({ api, sessions }: DrawerInjected): ReactElement {
                 : createElement('ul', { className: 'dsh-delete-session__list' },
                     ...trash.map((entry) => renderTrashRow(entry)),
                   )),
-          createElement('div', { className: 'dsh-delete-session__group-hint' },
-            strings.trashHint.replace('{limit}', String(trashLimit)),
-          ),
+          createElement(TrashAutoEvictOption, {
+            autoEvict,
+            busy: autoEvictBusy,
+            onToggle: (next: boolean) => void handleToggleAutoEvict(next),
+            limit: trashLimit,
+          }),
         ),
       ),
     ),

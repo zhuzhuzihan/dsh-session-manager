@@ -12,7 +12,7 @@
 
 - 设置页新增独立的「会话管理」分栏（与 Notifications 同级的设置分区）
 - 面板列出全部会话（标题 / 工作目录），底部折叠区单独展示**已归档会话**，支持**一键恢复**回到会话列表
-- **回收站**：删除的会话移入回收站（最多 10 条；满员时拒绝新删除并提示，绝不自动清除已有记录），可**恢复**或**彻底删除**；恢复原路径已被同名目录占用时返回 409 冲突并保留双方文件，由你明确选择如何处理
+- **回收站**：删除的会话移入回收站（最多 10 条；**默认**满员时拒绝新删除并提示、不自动清除已有记录；也可勾选「回收站满时自动滚动清除最早记录」开启滚动模式，开启后满员继续删除会先保住新记录再按顺序清出最早的回收站副本并明确提示数量），可**恢复**或**彻底删除**；恢复原路径已被同名目录占用时返回 409 冲突并保留双方文件，由你明确选择如何处理
 - **统计**：每个会话可在居中弹窗中查看完整近期活动统计（轮次 / 用户消息 / 助手消息 / 全部工具调用 / 活动窗口）
 - **继续会话**：一键打开会话并关闭面板；**暂停**：停止正在运行会话的当前回合
 - **未读 / 已读**：会话行标题旁显示状态点——手动未读为蓝色、官方等待输入为琥珀、官方完成提醒为绿色、运行中为转圈；点击官方状态点**就地已读**（不跳转），点击蓝色点清除未读，打开会话自动已读；官方侧边栏的对应会话行旁同步显示蓝色未读点
@@ -64,7 +64,7 @@ dsh plugin --profile web add /absolute/path/to/dsh-session-manager
 
 ```sh
 pnpm pack
-dsh plugin --profile web add /absolute/path/to/dsh-session-manager-0.4.2.tgz
+dsh plugin --profile web add /absolute/path/to/dsh-session-manager-0.4.3.tgz
 ```
 
 安装完成后**重启** `dsh web`（host 插件与客户端 bundle 需要重启加载）。
@@ -122,7 +122,7 @@ dsh plugin --profile web add /absolute/path/to/dsh-session-manager-0.4.2.tgz
 
 | 层 | 实现 |
 |---|---|
-| Host | `src/index.ts` 注册 8 条路由：`POST /delete`（归档 + 非 live 会话文件移入回收站 + 记录条目；满 10 条时先于归档/移动返回 409 `trash-full`）、`POST /restore`（文件移回 + 取消归档 + 删除条目；原路径已被占用时默认 409 `restore-conflict` 保留双方，可显式传 `resolution`（`keep-trash` 或 `keep-existing`）确认处理）、`POST /purge`（清除回收站条目；冲突态下只丢弃回收站副本并保留/取消归档原目录，普通态清除对应会话文件）、`GET /trash`（回收站列表与 `limit`）、`POST /open-folder`（打开日志目录）、`POST /pause`（暂停运行中会话）、`POST /stats`（会话活动统计）、`GET|POST /compaction-threshold`（读写全局压缩阈值）。通过 `ctx.sessionPersistence` 定位会话、`ctx.workspaceRegistry` 归档/取消归档（老版本回退 domain 写入）、`ctx.storageDomain` 持久化回收站条目与阈值；`ctx.agents` 检测运行中的会话并拒绝删除 |
+| Host | `src/index.ts` 注册 9 条路由：`POST /delete`（归档 + 非 live 会话文件移入回收站 + 记录条目；满 10 条时先于归档/移动返回 409 `trash-full`）、`POST /restore`（文件移回 + 取消归档 + 删除条目；原路径已被占用时默认 409 `restore-conflict` 保留双方，可显式传 `resolution`（`keep-trash` 或 `keep-existing`）确认处理）、`POST /purge`（清除回收站条目；冲突态下只丢弃回收站副本并保留/取消归档原目录，普通态清除对应会话文件）、`GET /trash`（回收站列表、`limit` 与 `autoEvict` 开关状态）、`POST /trash-auto-evict`（读写自动滚动开关）、`POST /open-folder`（打开日志目录）、`POST /pause`（暂停运行中会话）、`POST /stats`（会话活动统计）、`GET|POST /compaction-threshold`（读写全局压缩阈值）。通过 `ctx.sessionPersistence` 定位会话、`ctx.workspaceRegistry` 归档/取消归档（老版本回退 domain 写入）、`ctx.storageDomain` 持久化回收站条目与阈值；`ctx.agents` 检测运行中的会话并拒绝删除 |
 | Client | `src/client/index.ts` 通过官方 `settings.section` 插槽注册独立分栏，用 `useSessions` / `useWorkspaces` 标准数据源列出会话（含归档/回收站分组），删除/恢复/彻底删除调用 host 路由；抽屉通过 `sessions.list`（ObservableSnapshot）订阅实时列表；彻底删除的会话 id 记录在浏览器 localStorage，避免 live 会话删除后刷新「复活」 |
 
 - **未读机制**：手动未读集保存在浏览器 localStorage 的共享 key `dsh.session-unread.v1`（`{version:1, ids:[]}` 格式，与其他会话管理插件互通）；官方状态点（琥珀/绿色/转圈）由官方 `SessionSummary` 的 `pendingInteraction` / `completed` / `running` 字段驱动，点击就地已读通过清除官方提醒标记实现，无需打开会话；侧边栏的蓝色未读点由 MutationObserver 装饰官方树节点（官方行元素没有会话 id 属性，故按标题文本匹配）

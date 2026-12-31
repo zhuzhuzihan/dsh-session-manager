@@ -11,6 +11,8 @@ export declare const RESTORE_ROUTE = "/dsh-session-manager/restore";
 export declare const PURGE_ROUTE = "/dsh-session-manager/purge";
 /** List the current trash contents. */
 export declare const TRASH_ROUTE = "/dsh-session-manager/trash";
+/** Read/toggle the opt-in "evict oldest when trash is full" rolling mode (default off). */
+export declare const TRASH_AUTO_EVICT_ROUTE = "/dsh-session-manager/trash-auto-evict";
 /** Reveal a session's log directory in the system file manager. */
 export declare const OPEN_FOLDER_ROUTE = "/dsh-session-manager/open-folder";
 /** Stop a running session's current turn (pause). */
@@ -44,13 +46,27 @@ export interface ActionResultResponse {
     error?: string;
     /** Present on `trash-full` refusals: the trash capacity limit. */
     limit?: number;
+    /** How many oldest trash items were rolled out (only > 0 when auto-evict is enabled and full). */
+    evicted?: number;
 }
 /** GET /dsh-session-manager/trash response body. */
 export interface TrashListResponse {
     ok: boolean;
     entries: TrashEntry[];
-    /** Maximum entries kept; the oldest overflow is purged automatically. */
+    /** Maximum entries kept (oldest evicted only when `autoEvict` is enabled). */
     limit: number;
+    /** Whether full-trash soft deletes evict oldest items (absent/false = refuse with 409). */
+    autoEvict?: boolean;
+}
+/** POST /dsh-session-manager/trash-auto-evict request body. */
+export interface TrashAutoEvictRequest {
+    enabled: boolean;
+}
+/** POST /dsh-session-manager/trash-auto-evict response body. */
+export interface TrashAutoEvictResponse {
+    ok: boolean;
+    autoEvict?: boolean;
+    error?: string;
 }
 /** Fork refusal for an open/unsettled cut (DSH 0.4 uses `session/fork-unavailable`). */
 export declare function isForkUnavailableCode(code: string): boolean;
